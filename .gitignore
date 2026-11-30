@@ -1,0 +1,5 @@
+/target
+# AoC asks that puzzle inputs not be published
+/inputs/*.txt
+!/inputs/.gitkeep
+.env
