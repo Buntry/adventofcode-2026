@@ -18,7 +18,7 @@
 //      6 options · 7 vecs · 8 iterators · 9 maps · 10 structs · 15 numbers · 17 grammar
 //   B: 11 enums · 12 grids · 18 automata · 19 image
 //   C: 13 search · 20 dfs_topo
-//   D: 14 recursion · 21 dp · 22 logic
+//   D: 14 recursion · 21 dp · 22 logic · 27 solver
 //   E: 23 bits · 24 vm
 //   F: 25 simulation · 26 scaling · 16 AoC-shaped day
 
@@ -517,6 +517,7 @@ fn main() {
     recursion();
     dp();
     logic();
+    solver();
 
     println!("\n===== E. Bitwise Arithmetic, Virtual Machines, Reverse Engineering =====");
     bits();
@@ -1044,10 +1045,142 @@ fn scaling() {
     );
 }
 
+// ---------- 27. solvers ----------
+// four ways to solve "find the numbers that satisfy these equations":
+//   a. exact linear system (Gaussian elimination over fractions)  "where do these lines/rays meet?"
+//   b. xor system over bits (GF(2) elimination)                   "which switches flip these lights?"
+//   c. integer optimization with a library (good_lp, like PuLP)   "fewest presses to hit these totals"
+//   d. hand-rolled backtracking with pruning                      "fill the board so no rule breaks"
+
+// --- a. exact fractions, so 1/3 never turns into 0.33333 ---
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Frac { n: i128, d: i128 } // i128 leaves headroom: elimination multiplies big numbers together
+
+impl Frac {
+    fn new(n: i128, d: i128) -> Frac {
+        fn g(a: i128, b: i128) -> i128 { if b == 0 { a.abs() } else { g(b, a % b) } }
+        let k = g(n, d).max(1) * d.signum(); // reduce, and keep the sign on the numerator
+        Frac { n: n / k, d: d / k }
+    }
+    fn int(n: i128) -> Frac { Frac { n, d: 1 } }
+    fn is_zero(self) -> bool { self.n == 0 }
+    fn sub(self, o: Frac) -> Frac { Frac::new(self.n * o.d - o.n * self.d, self.d * o.d) }
+    fn mul(self, o: Frac) -> Frac { Frac::new(self.n * o.n, self.d * o.d) }
+    fn div(self, o: Frac) -> Frac { Frac::new(self.n * o.d, self.d * o.n) }
+}
+
+impl fmt::Display for Frac {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.d == 1 { write!(f, "{}", self.n) } else { write!(f, "{}/{}", self.n, self.d) }
+    }
+}
+
+// solve A·x = b, where each row is [a1, a2, ..., an, b]; None if there's no single answer
+fn gauss(mut m: Vec<Vec<Frac>>) -> Option<Vec<Frac>> {
+    let n = m.len();
+    for col in 0..n {
+        let pivot = (col..n).find(|&r| !m[r][col].is_zero())?; // a row with a nonzero entry in this column
+        m.swap(col, pivot);
+        let p = m[col][col];
+        for x in m[col].iter_mut() { *x = x.div(p); } // scale so the pivot becomes 1
+        for r in 0..n { // clear this column from every other row
+            if r == col || m[r][col].is_zero() { continue; }
+            let factor = m[r][col];
+            let pivot_row = m[col].clone(); // clone ends the borrow so m[r] can be mutated
+            for (x, &pv) in m[r].iter_mut().zip(&pivot_row) { *x = x.sub(factor.mul(pv)); }
+        }
+    }
+    Some(m.into_iter().map(|row| row[n]).collect()) // each row now reads x_i = value
+}
+
+fn rows(data: &[&[i128]]) -> Vec<Vec<Frac>> { data.iter().map(|r| r.iter().map(|&v| Frac::int(v)).collect()).collect() }
+
+// --- b. xor systems: each button is a bitmask of the lights it toggles ---
+// pressing a button twice cancels out, so each button is pressed 0 or 1 times
+fn xor_min_presses(buttons: &[u64], target: u64, lights: usize) -> Option<u32> {
+    // one row per light; bit j of the row = "button j touches this light", plus the target bit
+    let n = buttons.len();
+    let mut m: Vec<(u64, bool)> = (0..lights).map(|l| {
+        let row = (0..n).filter(|&j| buttons[j] >> l & 1 == 1).fold(0u64, |acc, j| acc | 1 << j);
+        (row, target >> l & 1 == 1)
+    }).collect();
+    let mut pivots = vec![]; // (row index, button column)
+    let mut r = 0;
+    for col in 0..n {
+        let Some(p) = (r..m.len()).find(|&i| m[i].0 >> col & 1 == 1) else { continue }; // no pivot = free button
+        m.swap(r, p);
+        for i in 0..m.len() {
+            if i != r && m[i].0 >> col & 1 == 1 { m[i].0 ^= m[r].0; m[i].1 ^= m[r].1; } // xor is both + and - here
+        }
+        pivots.push((r, col));
+        r += 1;
+    }
+    if m[r..].iter().any(|&(row, b)| row == 0 && b) { return None; } // 0 = 1: impossible
+    let free: Vec<usize> = (0..n).filter(|c| !pivots.iter().any(|&(_, pc)| pc == *c)).collect();
+    // try every setting of the free buttons; the pivot buttons are then forced
+    (0u64..1 << free.len()).map(|choice| {
+        let mut x = 0u64;
+        for (k, &f) in free.iter().enumerate() { if choice >> k & 1 == 1 { x |= 1 << f; } }
+        for &(row, col) in pivots.iter().rev() {
+            let others = (m[row].0 & !(1 << col) & x).count_ones() % 2 == 1;
+            if m[row].1 ^ others { x |= 1 << col; }
+        }
+        x.count_ones()
+    }).min()
+}
+
+// --- c. integer linear programming via good_lp (pure-Rust microlp backend) ---
+// minimize total presses so that each counter i ends exactly at targets[i]
+fn ilp_min_presses(buttons: &[Vec<usize>], targets: &[i32]) -> Option<i64> {
+    use good_lp::{constraint, microlp, variable, variables, Expression, Solution, SolverModel};
+    let mut vars = variables!();
+    let presses: Vec<_> = buttons.iter().map(|_| vars.add(variable().integer().min(0))).collect(); // one unknown per button
+    let total: Expression = presses.iter().sum();
+    let mut model = vars.minimise(total.clone()).using(microlp);
+    for (i, &t) in targets.iter().enumerate() {
+        let hits: Expression = buttons.iter().zip(&presses).filter(|(b, _)| b.contains(&i)).map(|(_, &p)| p).sum();
+        model = model.with(constraint!(hits == t)); // counter i gets +1 from each press of a button that touches it
+    }
+    let solution = model.solve().ok()?; // Err when the constraints can't all be met
+    Some(solution.eval(&total).round() as i64) // solvers work in f64, so round back to an integer
+}
+
+// --- d. backtracking: place one piece at a time, undo when a rule breaks ---
+fn count_queens(n: usize) -> u32 {
+    fn place(row: usize, n: usize, cols: u32, diag1: u32, diag2: u32) -> u32 {
+        if row == n { return 1; }
+        (0..n).filter(|&c| cols >> c & 1 == 0 && diag1 >> (row + c) & 1 == 0 && diag2 >> (row + n - c) & 1 == 0) // prune early
+            .map(|c| place(row + 1, n, cols | 1 << c, diag1 | 1 << (row + c), diag2 | 1 << (row + n - c)))
+            .sum() // passing new masks by value means there's nothing to undo
+    }
+    place(0, n, 0, 0, 0)
+}
+
+fn solver() {
+    // 2x + y - z = 8 · -3x - y + 2z = -11 · -2x + y + 2z = -3   →  x=2, y=3, z=-1
+    let three = gauss(rows(&[&[2, 1, -1, 8], &[-3, -1, 2, -11], &[-2, 1, 2, -3]])).unwrap();
+    let halves = gauss(rows(&[&[2, 0, 1], &[0, 3, 1]])).unwrap(); // 2x = 1, 3y = 1  →  1/2, 1/3
+    let parallel = gauss(rows(&[&[1, 1, 2], &[2, 2, 5]])); // no solution → None
+    // lights: buttons toggle {0,2}, {1,2}, {0,1}, {2}; turn on lights 0 and 1 only (0b011)
+    let lights = xor_min_presses(&[0b101, 0b110, 0b011, 0b100], 0b011, 3);
+    let no_way = xor_min_presses(&[0b011], 0b001, 2);
+    let counters = ilp_min_presses(&[vec![0, 1], vec![1, 2], vec![0], vec![2]], &[3, 5, 4]);
+    let infeasible = ilp_min_presses(&[vec![0, 1]], &[1, 2]);
+    let fmt_all = |xs: &[Frac]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+    println!("[{}] [{}] {parallel:?} {lights:?} {no_way:?} {counters:?} {infeasible:?} {}",
+        fmt_all(&three), fmt_all(&halves), count_queens(8));
+}
+
 #[cfg(test)] // only compiled for `cargo test`
 mod tests {
     use super::*; // bring the parent module's functions into scope
     #[test] fn p1() { assert_eq!(part1(EXAMPLE), 11); }
     #[test] fn p2() { assert_eq!(part2(EXAMPLE), 31); }
     #[test] #[should_panic] fn bad() { parse_instr("wat"); } // passes only if it panics
+    #[test] fn solvers() {
+        assert_eq!(gauss(rows(&[&[2, 1, -1, 8], &[-3, -1, 2, -11], &[-2, 1, 2, -3]])), Some(vec![Frac::int(2), Frac::int(3), Frac::int(-1)]));
+        assert_eq!(xor_min_presses(&[0b101, 0b110, 0b011, 0b100], 0b011, 3), Some(1));
+        assert_eq!(ilp_min_presses(&[vec![0, 1], vec![1, 2], vec![0], vec![2]], &[3, 5, 4]), Some(7));
+        assert_eq!(count_queens(8), 92);
+    }
 }

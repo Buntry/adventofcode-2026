@@ -5,5 +5,9 @@ edition = "2024"
 
 [dependencies]
 
+# only used by examples/ (cargo run --example x_in_y), not by the day solutions
+[dev-dependencies]
+good_lp = { version = "1.15", default-features = false, features = ["microlp"] }
+
 [profile.release]
 debug = true
